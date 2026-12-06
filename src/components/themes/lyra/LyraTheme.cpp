@@ -22,6 +22,7 @@
 #include "components/icons/library.h"
 #include "components/icons/recent.h"
 #include "components/icons/settings2.h"
+#include "components/icons/text.h"
 #include "components/icons/transfer.h"
 #include "components/icons/wifi.h"
 #include "fontIds.h"
@@ -40,6 +41,8 @@ const uint8_t* iconForName(UIIcon icon) {
   switch (icon) {
     case UIIcon::Folder:
       return FolderIcon;
+    case UIIcon::Text:
+      return TextIcon;
     case UIIcon::Book:
       return BookIcon;
     case UIIcon::Recent:

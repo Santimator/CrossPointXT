@@ -11,11 +11,13 @@
 #include <algorithm>
 
 #include "CrossPointSettings.h"
+#include "CrossPointState.h"
 #include "OpdsServerStore.h"
 #include "boot_sleep/BootActivity.h"
 #include "boot_sleep/SleepActivity.h"
 #include "browser/OpdsBookBrowserActivity.h"
 #include "components/HeaderBackTapTarget.h"
+#include "editor/TextEditorActivity.h"
 #include "home/CrashActivity.h"
 #include "home/FileBrowserActivity.h"
 #include "home/HomeActivity.h"
@@ -30,6 +32,10 @@
 #include "util/FullScreenMessageActivity.h"
 
 static portMUX_TYPE activityManagerSpinlock = portMUX_INITIALIZER_UNLOCKED;
+
+namespace {
+constexpr unsigned long INTERFACE_ORIENTATION_HOLD_MS = 700;
+}  // namespace
 
 void ActivityManager::begin() {
 #if defined(configNUM_CORES) && configNUM_CORES > 1
@@ -73,6 +79,7 @@ void ActivityManager::renderTaskLoop() {
       // Night mode is a global output polarity applied to every activity.
       // The sleep screen forces normal polarity itself (SleepActivity).
       display.setInverted(SETTINGS.screenInverted != 0);
+      applyInterfaceOrientation();
       currentActivity->render(std::move(lock));
     }
     // Notify any task blocked in requestUpdateAndWait() that the render is done.
@@ -87,7 +94,82 @@ void ActivityManager::renderTaskLoop() {
   }
 }
 
+void ActivityManager::applyInterfaceOrientation() {
+  // CrossPointXT: the landscape toggle is scoped to the text editor; every
+  // other activity keeps managing its own orientation as in upstream.
+  if (!currentActivityIsTextEditor()) return;
+  renderer.setOrientation(interfaceLandscape ? GfxRenderer::Orientation::LandscapeClockwise
+                                             : GfxRenderer::Orientation::Portrait);
+}
+
+void ActivityManager::notifyInterfaceOrientationChanged() {
+  for (auto& activity : stackActivities) {
+    if (activity) {
+      activity->onInterfaceOrientationChanged(interfaceLandscape);
+    }
+  }
+  if (currentActivity) {
+    currentActivity->onInterfaceOrientationChanged(interfaceLandscape);
+  }
+}
+
+bool ActivityManager::handleInterfaceOrientationHold() {
+  if (!currentActivityIsTextEditor()) {
+    interfaceOrientationHoldConsumed = false;
+    return false;
+  }
+  if (!mappedInput.isPressed(MappedInputManager::Button::Right)) {
+    interfaceOrientationHoldConsumed = false;
+    return false;
+  }
+
+  if (interfaceOrientationHoldConsumed) {
+    return true;
+  }
+
+  if (mappedInput.getHeldTime() < INTERFACE_ORIENTATION_HOLD_MS) {
+    return false;
+  }
+
+  interfaceLandscape = !interfaceLandscape;
+  interfaceOrientationHoldConsumed = true;
+  LOG_INF("ACT", "Interface orientation changed to %s", interfaceLandscape ? "landscape" : "portrait");
+  persistInterfaceOrientationForCurrentActivity();
+  applyInterfaceOrientation();
+  notifyInterfaceOrientationChanged();
+  requestUpdate(true);
+  return true;
+}
+
+bool ActivityManager::currentActivityIsTextEditor() const {
+  return currentActivity && currentActivity->name == "TextEditor";
+}
+
+void ActivityManager::persistInterfaceOrientationForCurrentActivity() {
+  if (!currentActivityIsTextEditor() || APP_STATE.textEditorLandscape == interfaceLandscape) {
+    return;
+  }
+
+  APP_STATE.textEditorLandscape = interfaceLandscape;
+  APP_STATE.saveToFile();
+}
+
+void ActivityManager::resetInterfaceOrientation() {
+  persistInterfaceOrientationForCurrentActivity();
+  if (!interfaceLandscape) {
+    interfaceOrientationHoldConsumed = false;
+    return;
+  }
+
+  interfaceLandscape = false;
+  interfaceOrientationHoldConsumed = false;
+  renderer.setOrientation(GfxRenderer::Orientation::Portrait);
+  LOG_INF("ACT", "Interface orientation reset to portrait");
+}
+
 void ActivityManager::loop() {
+  if (handleInterfaceOrientationHold()) return;
+
   if (mappedInput.consumeSuppressedRelease()) return;
 
   if (currentActivity && currentActivity->requiresExclusiveStorageLoop()) {
@@ -262,6 +344,17 @@ void ActivityManager::goToUsbDrive() {
 #endif
 }
 
+void ActivityManager::goToTextEditor() {
+  interfaceLandscape = APP_STATE.textEditorLandscape;
+  interfaceOrientationHoldConsumed = false;
+  auto activity = makeUniqueNoThrow<TextEditorActivity>(renderer, mappedInput);
+  if (!activity) {
+    LOG_ERR("ACT", "OOM: Text Editor activity");
+    return;
+  }
+  replaceActivity(std::move(activity));
+}
+
 void ActivityManager::goToSettings() { replaceActivity(std::make_unique<SettingsActivity>(renderer, mappedInput)); }
 
 void ActivityManager::goToFileBrowser(std::string path) {
@@ -331,10 +424,13 @@ void ActivityManager::goHome(HomeMenuItem initialMenuItem, bool cleanInitialRefr
       initialMenuItem = HomeMenuItem::OPDS_BROWSER;
     } else if (activityName == "CrossPointWebServer") {
       initialMenuItem = HomeMenuItem::FILE_TRANSFER;
+    } else if (activityName == "TextEditor") {
+      initialMenuItem = HomeMenuItem::TEXT_EDITOR;
     } else if (activityName == "Settings") {
       initialMenuItem = HomeMenuItem::SETTINGS_MENU;
     }
   }
+  resetInterfaceOrientation();
   replaceActivity(std::make_unique<HomeActivity>(renderer, mappedInput, initialMenuItem, cleanInitialRefresh));
 }
 void ActivityManager::goToCrashReport() { replaceActivity(std::make_unique<CrashActivity>(renderer, mappedInput)); }
