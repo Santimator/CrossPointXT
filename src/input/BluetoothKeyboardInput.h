@@ -43,6 +43,9 @@ class BluetoothKeyboardInput {
   void update();
   bool isAvailable() const;
   bool isConnected() const;
+  // Scanning or connecting: both are bounded by their timeouts.
+  bool isBusy() const { return scanning || connecting; }
+  unsigned long millisSinceLastKey() const;
   bool popEvent(KeyEvent& event);
   int getCandidateCount() const;
   int getSelectedCandidateIndex() const { return selectedCandidateIndex; }
@@ -70,10 +73,13 @@ class BluetoothKeyboardInput {
   volatile bool scanning = false;
   volatile bool scanRequested = false;
   volatile bool unavailable = false;
+  volatile bool lowMemory = false;
+  // Set from the NimBLE host task; the scan is stopped from update() on the main task.
+  volatile bool stopScanRequested = false;
+  volatile unsigned long lastKeyAt = 0;
   volatile uint16_t devicesSeen = 0;
   volatile uint16_t candidatesSeen = 0;
   volatile uint32_t statusVersion = 0;
-  unsigned long lastScanStart = 0;
   mutable char statusText[72] = {};
   Candidate candidates[MAX_CANDIDATES];
   Candidate savedKeyboard;
@@ -99,6 +105,8 @@ class BluetoothKeyboardInput {
   unsigned long cursorArrowKeyHoldStartedAt = 0;
   unsigned long nextCursorArrowWordAt = 0;
 
+  bool startStack();
+  void shutdownStack();
   void loadSavedKeyboard();
   void recordCandidate(const Candidate& candidate);
   void requestAutoConnect(const Candidate& candidate);
@@ -124,6 +132,8 @@ class BluetoothKeyboardInput {
   friend void bluetoothKeyboardInputSetScanning(bool value);
   friend void bluetoothKeyboardInputSetScanRequested(bool value);
   friend void bluetoothKeyboardInputSetUnavailable(bool value);
+  friend void bluetoothKeyboardInputRequestScanStop(bool lowMemory);
+  friend bool bluetoothKeyboardInputScanStopPending();
   friend void bluetoothKeyboardInputRecordDevice(bool candidate);
   friend void bluetoothKeyboardInputRecordCandidate(const Candidate& candidate);
   friend void bluetoothKeyboardInputRequestAutoConnect(const Candidate& candidate);

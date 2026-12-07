@@ -13,6 +13,7 @@ class TextEditorActivity final : public Activity {
   static constexpr const char* DEFAULT_NOTE_NAME = "Untitled.txt";
   static constexpr size_t MAX_TEXT_BYTES = 64 * 1024;
   static constexpr unsigned long AUTOSAVE_DELAY_MS = 2000;
+  static constexpr unsigned long KEYBOARD_ACTIVITY_WINDOW_MS = 1000;
   static constexpr unsigned long SIDE_BUTTON_HOLD_MS = 700;
   static constexpr unsigned long CURSOR_WORD_HOLD_MS = 1000;
   static constexpr unsigned long CURSOR_WORD_REPEAT_MS = 1000;
@@ -116,6 +117,5 @@ class TextEditorActivity final : public Activity {
   void onExit() override;
   void loop() override;
   void render(RenderLock&&) override;
-  bool skipLoopDelay() override { return true; }
-  bool preventAutoSleep() override { return true; }
+  bool preventAutoSleep() override;
 };

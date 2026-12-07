@@ -37,8 +37,8 @@ void HalPowerManager::setPowerSaving(bool enabled) {
   }
 
   auto wifiMode = WiFi.getMode();
-  if (wifiMode != WIFI_MODE_NULL) {
-    // Wifi is active, force disabling power saving
+  if (wifiMode != WIFI_MODE_NULL || bleActive) {
+    // A radio is active, force disabling power saving
     enabled = false;
   }
 
@@ -64,6 +64,11 @@ void HalPowerManager::setPowerSaving(bool enabled) {
   }
 
   // Otherwise, no change needed
+}
+
+void HalPowerManager::setBleActive(const bool active) {
+  bleActive = active;
+  if (active) setPowerSaving(false);
 }
 
 void HalPowerManager::startDeepSleep(HalGPIO& gpio) const {

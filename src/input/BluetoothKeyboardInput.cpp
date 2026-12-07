@@ -1,11 +1,14 @@
 #include "BluetoothKeyboardInput.h"
 
 #include <Arduino.h>
+#include <HalMemory.h>
+#include <HalPowerManager.h>
 #include <HalStorage.h>
 #include <Logging.h>
 
 #include <algorithm>
 #include <cctype>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -23,6 +26,8 @@ void bluetoothKeyboardInputSetConnected(bool value);
 void bluetoothKeyboardInputSetConnecting(bool value);
 void bluetoothKeyboardInputSetScanning(bool value);
 void bluetoothKeyboardInputSetScanRequested(bool value);
+void bluetoothKeyboardInputRequestScanStop(bool lowMemory);
+bool bluetoothKeyboardInputScanStopPending();
 void bluetoothKeyboardInputRecordDevice(bool candidate);
 void bluetoothKeyboardInputRecordCandidate(const BluetoothKeyboardInput::Candidate& candidate);
 void bluetoothKeyboardInputRequestAutoConnect(const BluetoothKeyboardInput::Candidate& candidate);
@@ -35,15 +40,28 @@ constexpr uint16_t HID_REPORT_UUID = 0x2A4D;
 constexpr uint8_t HID_BOOT_PROTOCOL = 0x00;
 constexpr uint16_t APPEARANCE_GENERIC_HID = 0x03C0;
 constexpr uint16_t APPEARANCE_KEYBOARD = 0x03C1;
-constexpr unsigned long SCAN_INTERVAL_MS = 30000;
-constexpr unsigned long SAVED_KEYBOARD_SCAN_INTERVAL_MS = 1000;
-constexpr unsigned long SCAN_DURATION_MS = 8000;
+// Scans only run on request (entering the editor, a button press while unpaired, a dropped link)
+// and each one is bounded; there is no background rescan.
+constexpr uint32_t DISCOVERY_SCAN_MS = 10000;
+constexpr uint32_t RECONNECT_SCAN_MS = 20000;
+constexpr int8_t TX_POWER_DBM = 3;
+// NimBLE allocates with plain new, which aborts on OOM under -fno-exceptions. BLE is not
+// started, and a scan or connect is not run, below these margins.
+constexpr size_t MIN_FREE_HEAP_TO_START = 40 * 1024;
+constexpr size_t MIN_LARGEST_BLOCK_TO_START = 12 * 1024;
+constexpr size_t MIN_FREE_HEAP_WHILE_ACTIVE = 16 * 1024;
+constexpr size_t MIN_LARGEST_BLOCK_WHILE_ACTIVE = 4 * 1024;
 constexpr uint32_t CONNECT_TIMEOUT_MS = 8000;
 constexpr unsigned long WORD_HOLD_DELAY_MS = 1000;
 constexpr unsigned long WORD_REPEAT_MS = 1000;
 
 portMUX_TYPE queueMux = portMUX_INITIALIZER_UNLOCKED;
 portMUX_TYPE stateMux = portMUX_INITIALIZER_UNLOCKED;
+
+bool heapAbove(const size_t minFree, const size_t minLargestBlock) {
+  const auto heap = HalMemory::getInternalHeap();
+  return heap.freeBytes >= minFree && heap.largestBlockBytes >= minLargestBlock;
+}
 
 #if CROSSPOINT_HAS_NIMBLE
 NimBLEClient* connectedClient = nullptr;
@@ -87,21 +105,39 @@ class KeyboardClientCallbacks : public NimBLEClientCallbacks {
 
 KeyboardClientCallbacks clientCallbacks;
 
+// A keyboard that advertises but keeps refusing the link would otherwise cycle scan -> connect
+// forever. After this many failures in a row the editor waits for a button press.
+constexpr int MAX_CONNECT_ATTEMPTS = 2;
+int consecutiveConnectFailures = 0;
+
+void retryAfterConnectFailure() {
+  consecutiveConnectFailures++;
+  if (consecutiveConnectFailures < MAX_CONNECT_ATTEMPTS) bluetoothKeyboardInputSetScanRequested(true);
+}
+
 bool connectKeyboardAddress(const NimBLEAddress& address, const char* name) {
   if (connectedClient != nullptr) return true;
 
   NimBLEDevice::getScan()->stop();
   bluetoothKeyboardInputSetScanning(false);
+  if (!heapAbove(MIN_FREE_HEAP_WHILE_ACTIVE, MIN_LARGEST_BLOCK_WHILE_ACTIVE)) {
+    LOG_ERR("BTK", "Not enough heap to connect");
+    bluetoothKeyboardInputRequestScanStop(true);
+    bluetoothKeyboardInputSetConnecting(false);
+    return false;
+  }
   bluetoothKeyboardInputSetConnecting(true);
 
   auto* client = NimBLEDevice::createClient();
   if (!client) {
     bluetoothKeyboardInputSetConnecting(false);
-    bluetoothKeyboardInputSetScanRequested(true);
+    retryAfterConnectFailure();
     return false;
   }
 
   client->setClientCallbacks(&clientCallbacks, false);
+  // Freed by NimBLE once the link drops; connect failures are deleted explicitly below.
+  client->setSelfDelete(true, false);
   client->setConnectTimeout(CONNECT_TIMEOUT_MS);
   client->setConnectRetries(0);
   client->setConnectionParams(24, 48, 0, 60);
@@ -112,7 +148,7 @@ bool connectKeyboardAddress(const NimBLEAddress& address, const char* name) {
     LOG_ERR("BTK", "Connect failed, rc=%d", client->getLastError());
     NimBLEDevice::deleteClient(client);
     bluetoothKeyboardInputSetConnecting(false);
-    bluetoothKeyboardInputSetScanRequested(true);
+    retryAfterConnectFailure();
     return false;
   }
 
@@ -122,7 +158,7 @@ bool connectKeyboardAddress(const NimBLEAddress& address, const char* name) {
     client->disconnect();
     NimBLEDevice::deleteClient(client);
     bluetoothKeyboardInputSetConnecting(false);
-    bluetoothKeyboardInputSetScanRequested(true);
+    retryAfterConnectFailure();
     return false;
   }
 
@@ -156,11 +192,12 @@ bool connectKeyboardAddress(const NimBLEAddress& address, const char* name) {
     client->disconnect();
     NimBLEDevice::deleteClient(client);
     bluetoothKeyboardInputSetConnecting(false);
-    bluetoothKeyboardInputSetScanRequested(true);
+    retryAfterConnectFailure();
     return false;
   }
 
   connectedClient = client;
+  consecutiveConnectFailures = 0;
   bluetoothKeyboardInputSetConnecting(false);
   bluetoothKeyboardInputSetConnected(true);
   BluetoothKeyboardInput::Candidate connectedKeyboard;
@@ -176,6 +213,12 @@ bool connectKeyboardAddress(const NimBLEAddress& address, const char* name) {
 class KeyboardAdvertisedDeviceCallbacks : public NimBLEScanCallbacks {
  public:
   void onResult(const NimBLEAdvertisedDevice* advertisedDevice) override {
+    if (bluetoothKeyboardInputScanStopPending()) return;
+    if (!heapAbove(MIN_FREE_HEAP_WHILE_ACTIVE, MIN_LARGEST_BLOCK_WHILE_ACTIVE)) {
+      bluetoothKeyboardInputRequestScanStop(true);
+      return;
+    }
+
     BluetoothKeyboardInput::Candidate keyboardCandidate;
     const std::string name = advertisedDevice->haveName() ? advertisedDevice->getName() : "Unnamed keyboard";
     const NimBLEAddress& address = advertisedDevice->getAddress();
@@ -211,8 +254,9 @@ class KeyboardAdvertisedDeviceCallbacks : public NimBLEScanCallbacks {
               keyboardCandidate.address);
       std::strncpy(keyboardCandidate.name, connectName, sizeof(keyboardCandidate.name) - 1);
       bluetoothKeyboardInputRequestAutoConnect(keyboardCandidate);
-      NimBLEDevice::getScan()->stop();
-      bluetoothKeyboardInputSetScanning(false);
+      // Never stop the scan from inside this callback: with maxResults 0, stop() frees the
+      // advertised device NimBLE is still using once onResult() returns.
+      bluetoothKeyboardInputRequestScanStop(false);
     } else if ((savedKeyboard || bondedDevice) && !advertisedDevice->isConnectable()) {
       LOG_DBG("BTK", "Saved/bonded keyboard advertisement is not connectable yet");
     }
@@ -259,6 +303,17 @@ void bluetoothKeyboardInputSetUnavailable(const bool value) {
   BT_KEYBOARD.bumpStatus();
 }
 
+void bluetoothKeyboardInputRequestScanStop(const bool lowMemory) {
+  if (lowMemory && !BT_KEYBOARD.lowMemory) {
+    BT_KEYBOARD.lowMemory = true;
+    LOG_ERR("BTK", "Heap low, stopping Bluetooth activity");
+  }
+  BT_KEYBOARD.stopScanRequested = true;
+  BT_KEYBOARD.bumpStatus();
+}
+
+bool bluetoothKeyboardInputScanStopPending() { return BT_KEYBOARD.stopScanRequested; }
+
 void bluetoothKeyboardInputRecordDevice(const bool candidate) {
   BT_KEYBOARD.devicesSeen = BT_KEYBOARD.devicesSeen + 1;
   if (candidate) BT_KEYBOARD.candidatesSeen = BT_KEYBOARD.candidatesSeen + 1;
@@ -283,6 +338,9 @@ void BluetoothKeyboardInput::begin() {
   scanning = false;
   scanRequested = true;
   unavailable = false;
+  lowMemory = false;
+  stopScanRequested = false;
+  lastKeyAt = 0;
   devicesSeen = 0;
   candidatesSeen = 0;
   hasPendingAutoConnect = false;
@@ -296,59 +354,90 @@ void BluetoothKeyboardInput::begin() {
   bumpStatus();
 
 #if CROSSPOINT_HAS_NIMBLE
-  if (!started) {
-    if (!NimBLEDevice::init("CrossPoint")) {
-      LOG_ERR("BTK", "NimBLE init failed");
-      unavailable = true;
-      bumpStatus();
-      return;
-    }
-    NimBLEDevice::setSecurityIOCap(BLE_SM_IO_CAP_NO_IO);
-    NimBLEDevice::setSecurityAuth(true, false, true);
-    NimBLEDevice::setPower(9);  // dBm
-    auto* scan = NimBLEDevice::getScan();
-    scan->setScanCallbacks(&scanCallbacks, false);
-    scan->setActiveScan(true);
-    scan->setInterval(45);
-    scan->setWindow(30);
-    started = true;
-  }
-
-  if (connectedClient != nullptr) {
-    connected = true;
-    connecting = false;
-    scanning = false;
-    scanRequested = false;
-    bumpStatus();
-    return;
-  }
+  startStack();
 #else
   unavailable = true;
 #endif
 }
 
-void BluetoothKeyboardInput::stop() {
+bool BluetoothKeyboardInput::startStack() {
 #if CROSSPOINT_HAS_NIMBLE
-  if (started) {
-    NimBLEDevice::getScan()->stop();
-    if (connectedClient) {
-      NimBLEClient* client = connectedClient;
-      connectedClient = nullptr;
-      // Disconnects and frees the client once the link drops; deinit() below waits for that.
-      NimBLEDevice::deleteClient(client);
-    }
-    // Tears down the host task and the controller and frees the scan object, returning the
-    // BLE heap to the rest of the firmware. begin() runs the full init again.
-    if (!NimBLEDevice::deinit(true)) {
-      LOG_ERR("BTK", "NimBLE deinit failed");
-    }
-    started = false;
+  if (started) return true;
+
+  const auto before = HalMemory::getInternalHeap();
+  if (before.freeBytes < MIN_FREE_HEAP_TO_START || before.largestBlockBytes < MIN_LARGEST_BLOCK_TO_START) {
+    LOG_ERR("BTK", "Not enough heap to start BLE: free=%u largest=%u", static_cast<unsigned>(before.freeBytes),
+            static_cast<unsigned>(before.largestBlockBytes));
+    lowMemory = true;
+    bumpStatus();
+    return false;
   }
+
+  powerManager.setBleActive(true);
+  if (!NimBLEDevice::init("CrossPoint")) {
+    LOG_ERR("BTK", "NimBLE init failed");
+    NimBLEDevice::deinit(true);
+    powerManager.setBleActive(false);
+    unavailable = true;
+    bumpStatus();
+    return false;
+  }
+  NimBLEDevice::setSecurityIOCap(BLE_SM_IO_CAP_NO_IO);
+  NimBLEDevice::setSecurityAuth(true, false, true);
+  NimBLEDevice::setPower(TX_POWER_DBM);
+  auto* scan = NimBLEDevice::getScan();
+  scan->setScanCallbacks(&scanCallbacks, false);
+  // Hand each advertiser to onResult() and free it; nothing reads the stored scan results.
+  scan->setMaxResults(0);
+  scan->setActiveScan(true);
+  scan->setInterval(45);
+  scan->setWindow(30);
+  started = true;
+
+  const auto after = HalMemory::getInternalHeap();
+  LOG_INF("BTK", "BLE started: free heap %u -> %u, largest block %u", static_cast<unsigned>(before.freeBytes),
+          static_cast<unsigned>(after.freeBytes), static_cast<unsigned>(after.largestBlockBytes));
+  if (after.freeBytes < MIN_FREE_HEAP_WHILE_ACTIVE || after.largestBlockBytes < MIN_LARGEST_BLOCK_WHILE_ACTIVE) {
+    LOG_ERR("BTK", "Heap too low after BLE init, shutting BLE down");
+    shutdownStack();
+    lowMemory = true;
+    bumpStatus();
+    return false;
+  }
+  return true;
+#else
+  return false;
 #endif
+}
+
+void BluetoothKeyboardInput::shutdownStack() {
+#if CROSSPOINT_HAS_NIMBLE
+  if (!started) return;
+  NimBLEDevice::getScan()->stop();
+  if (connectedClient) {
+    NimBLEClient* client = connectedClient;
+    connectedClient = nullptr;
+    // Disconnects and frees the client once the link drops; deinit() below waits for that.
+    NimBLEDevice::deleteClient(client);
+  }
+  // Tears down the host task and the controller and frees the scan object, returning the
+  // BLE heap to the rest of the firmware. begin() runs the full init again.
+  if (!NimBLEDevice::deinit(true)) {
+    LOG_ERR("BTK", "NimBLE deinit failed");
+  }
+  started = false;
+  powerManager.setBleActive(false);
+  LOG_INF("BTK", "BLE stopped: free heap %u", static_cast<unsigned>(HalMemory::getInternalHeap().freeBytes));
+#endif
+}
+
+void BluetoothKeyboardInput::stop() {
+  shutdownStack();
   connected = false;
   connecting = false;
   scanning = false;
   scanRequested = false;
+  stopScanRequested = false;
   hasPendingAutoConnect = false;
   pendingAutoConnectDeferred = false;
   deleteKeyHeld = false;
@@ -364,6 +453,13 @@ void BluetoothKeyboardInput::stop() {
 void BluetoothKeyboardInput::update() {
 #if CROSSPOINT_HAS_NIMBLE
   if (!started || unavailable) return;
+
+  if (stopScanRequested) {
+    NimBLEDevice::getScan()->stop();
+    stopScanRequested = false;
+    scanning = false;
+    bumpStatus();
+  }
 
   if (connectedClient != nullptr) {
     if (!connected) {
@@ -403,7 +499,7 @@ void BluetoothKeyboardInput::update() {
   if (connecting || scanning) return;
 
   if (connected) {
-    LOG_DBG("BTK", "Keyboard client missing; returning to scan mode");
+    LOG_DBG("BTK", "Keyboard client missing; scanning once to reconnect");
     connected = false;
     deleteKeyHeld = false;
     deleteKeyWordModifierHeld = false;
@@ -411,16 +507,24 @@ void BluetoothKeyboardInput::update() {
     bumpStatus();
   }
 
-  const unsigned long now = millis();
-  const unsigned long scanInterval = hasSavedKeyboard ? SAVED_KEYBOARD_SCAN_INTERVAL_MS : SCAN_INTERVAL_MS;
-  if (!connected && (scanRequested || now - lastScanStart >= scanInterval)) {
-    scanRequested = false;
-    lastScanStart = now;
-    LOG_DBG("BTK", "Starting BLE keyboard scan for %lu ms", SCAN_DURATION_MS);
-    scanning = NimBLEDevice::getScan()->start(SCAN_DURATION_MS, false, true);
+  if (!scanRequested || lowMemory) return;
+  scanRequested = false;
+  if (!heapAbove(MIN_FREE_HEAP_WHILE_ACTIVE, MIN_LARGEST_BLOCK_WHILE_ACTIVE)) {
+    LOG_ERR("BTK", "Not enough heap to scan");
+    lowMemory = true;
     bumpStatus();
+    return;
   }
+  const uint32_t duration = hasSavedKeyboard ? RECONNECT_SCAN_MS : DISCOVERY_SCAN_MS;
+  LOG_DBG("BTK", "Starting BLE keyboard scan for %lu ms", static_cast<unsigned long>(duration));
+  scanning = NimBLEDevice::getScan()->start(duration, false, true);
+  bumpStatus();
 #endif
+}
+
+unsigned long BluetoothKeyboardInput::millisSinceLastKey() const {
+  const unsigned long last = lastKeyAt;
+  return last == 0 ? ULONG_MAX : millis() - last;
 }
 
 bool BluetoothKeyboardInput::isAvailable() const { return !unavailable; }
@@ -461,6 +565,12 @@ void BluetoothKeyboardInput::selectPreviousCandidate() {
 }
 
 void BluetoothKeyboardInput::requestScan() {
+  if (connected || connecting || scanning) return;
+#if CROSSPOINT_HAS_NIMBLE
+  consecutiveConnectFailures = 0;
+#endif
+  lowMemory = false;
+  if (!startStack()) return;
   scanRequested = true;
   bumpStatus();
 }
@@ -495,6 +605,7 @@ bool BluetoothKeyboardInput::popEvent(KeyEvent& event) {
 
 const char* BluetoothKeyboardInput::getStatusText() const {
   if (!isAvailable()) return "BLE keyboard support missing";
+  if (lowMemory) return "Not enough memory for Bluetooth";
   if (isConnected()) return "Keyboard connected";
   if (connecting) return "Connecting to keyboard";
   if (hasSavedKeyboard && scanning) {
@@ -509,11 +620,16 @@ const char* BluetoothKeyboardInput::getStatusText() const {
     snprintf(statusText, sizeof(statusText), "Scanning for keyboard (%u seen)", devicesSeen);
     return statusText;
   }
-  if (devicesSeen > 0) {
-    snprintf(statusText, sizeof(statusText), "Pair keyboard (%u seen, %u candidates)", devicesSeen, candidatesSeen);
+  if (scanRequested) return "Starting Bluetooth";
+  if (hasSavedKeyboard) {
+    snprintf(statusText, sizeof(statusText), "%s not found. Press a button to retry", savedKeyboard.name);
     return statusText;
   }
-  return "Pair a Bluetooth keyboard";
+  if (devicesSeen > 0) {
+    snprintf(statusText, sizeof(statusText), "No keyboard found (%u seen). Press a button", devicesSeen);
+    return statusText;
+  }
+  return "Press a button to search for a keyboard";
 }
 
 void BluetoothKeyboardInput::loadSavedKeyboard() {
@@ -626,6 +742,7 @@ void BluetoothKeyboardInput::clearQueue() {
 }
 
 void BluetoothKeyboardInput::pushEvent(const KeyEvent event) {
+  lastKeyAt = millis();
   taskENTER_CRITICAL(&queueMux);
   const uint8_t nextHead = (queueHead + 1) % QUEUE_SIZE;
   if (nextHead != queueTail) {

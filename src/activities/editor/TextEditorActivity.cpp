@@ -51,6 +51,12 @@ void TextEditorActivity::onExit() {
   Activity::onExit();
 }
 
+bool TextEditorActivity::preventAutoSleep() {
+  // Keyboard typing does not reach the button-based inactivity timer, so report it here. Pairing
+  // is bounded by the scan and connect timeouts.
+  return BT_KEYBOARD.isBusy() || BT_KEYBOARD.millisSinceLastKey() < KEYBOARD_ACTIVITY_WINDOW_MS;
+}
+
 void TextEditorActivity::loop() {
   if (!creatingNewFile && mappedInput.wasReleased(MappedInputManager::Button::Back)) {
     onGoHome();
