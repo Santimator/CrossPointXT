@@ -52,6 +52,8 @@ constexpr size_t MIN_LARGEST_BLOCK_TO_START = 12 * 1024;
 constexpr size_t MIN_FREE_HEAP_WHILE_ACTIVE = 16 * 1024;
 constexpr size_t MIN_LARGEST_BLOCK_WHILE_ACTIVE = 4 * 1024;
 constexpr uint32_t CONNECT_TIMEOUT_MS = 8000;
+// NimBLE's blocking secureConnection() waits forever; pairing is started async and bounded here.
+constexpr unsigned long PAIRING_TIMEOUT_MS = 15000;
 constexpr unsigned long WORD_HOLD_DELAY_MS = 1000;
 constexpr unsigned long WORD_REPEAT_MS = 1000;
 
@@ -92,6 +94,16 @@ void notifyCallback(NimBLERemoteCharacteristic* characteristic, uint8_t* data, s
 
 class KeyboardClientCallbacks : public NimBLEClientCallbacks {
  public:
+  void onAuthenticationComplete(NimBLEConnInfo& connInfo) override {
+    LOG_INF("BTK", "Pairing complete: encrypted=%d bonded=%d authenticated=%d key=%u", connInfo.isEncrypted(),
+            connInfo.isBonded(), connInfo.isAuthenticated(), connInfo.getSecKeySize());
+  }
+
+  void onPassKeyEntry(NimBLEConnInfo& connInfo) override {
+    LOG_ERR("BTK", "Keyboard asked the X3 to enter a passkey; not supported");
+    NimBLEDevice::injectPassKey(connInfo, 0);
+  }
+
   void onDisconnect(NimBLEClient* client, int reason) override {
     LOG_INF("BTK", "BLE HID keyboard disconnected, reason=%d", reason);
     if (client == connectedClient) {
@@ -144,14 +156,16 @@ bool connectKeyboardAddress(const NimBLEAddress& address, const char* name) {
 
   LOG_INF("BTK", "Connecting to BLE keyboard candidate '%s' (%s, type=%u, timeout=%lu ms)", name,
           address.toString().c_str(), address.getType(), CONNECT_TIMEOUT_MS);
+  const unsigned long connectStart = millis();
   if (!client->connect(address)) {
-    LOG_ERR("BTK", "Connect failed, rc=%d", client->getLastError());
+    LOG_ERR("BTK", "Connect failed after %lu ms, rc=%d", millis() - connectStart, client->getLastError());
     NimBLEDevice::deleteClient(client);
     bluetoothKeyboardInputSetConnecting(false);
     retryAfterConnectFailure();
     return false;
   }
 
+  LOG_INF("BTK", "Link up after %lu ms, discovering HID service", millis() - connectStart);
   auto* hidService = client->getService(NimBLEUUID(HID_SERVICE_UUID));
   if (!hidService) {
     LOG_ERR("BTK", "Connected candidate has no HID service");
@@ -162,7 +176,25 @@ bool connectKeyboardAddress(const NimBLEAddress& address, const char* name) {
     return false;
   }
 
-  client->secureConnection(false);
+  LOG_INF("BTK", "HID service found after %lu ms, pairing", millis() - connectStart);
+  if (!client->secureConnection(true)) {
+    LOG_ERR("BTK", "Could not start pairing, rc=%d", client->getLastError());
+  }
+  const unsigned long pairingStart = millis();
+  while (client->isConnected() && !client->getConnInfo().isEncrypted() &&
+         millis() - pairingStart < PAIRING_TIMEOUT_MS) {
+    delay(50);
+  }
+  if (!client->isConnected() || !client->getConnInfo().isEncrypted()) {
+    LOG_ERR("BTK", "Pairing failed after %lu ms (connected=%d, rc=%d)", millis() - pairingStart,
+            client->isConnected(), client->getLastError());
+    client->disconnect();
+    NimBLEDevice::deleteClient(client);
+    bluetoothKeyboardInputSetConnecting(false);
+    retryAfterConnectFailure();
+    return false;
+  }
+  LOG_INF("BTK", "Link encrypted after %lu ms", millis() - pairingStart);
 
   if (auto* protocolMode = hidService->getCharacteristic(NimBLEUUID(HID_PROTOCOL_MODE_UUID))) {
     protocolMode->writeValue(&HID_BOOT_PROTOCOL, 1, true);
@@ -187,6 +219,7 @@ bool connectKeyboardAddress(const NimBLEAddress& address, const char* name) {
     }
   }
 
+  LOG_INF("BTK", "Subscribed to %d report(s) after %lu ms", subscribedReports, millis() - connectStart);
   if (subscribedReports == 0) {
     LOG_ERR("BTK", "Could not subscribe to any keyboard input report");
     client->disconnect();
