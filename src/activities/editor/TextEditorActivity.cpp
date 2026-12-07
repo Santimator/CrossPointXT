@@ -714,8 +714,8 @@ bool TextEditorActivity::handlePairingControls() {
     const bool nextPressed = mappedInput.wasPressed(MappedInputManager::Button::Right) ||
                              mappedInput.wasPressed(MappedInputManager::Button::Down) ||
                              mappedInput.wasPressed(MappedInputManager::Button::PageForward);
-    const bool connectPressed = mappedInput.wasPressed(MappedInputManager::Button::Confirm) ||
-                                mappedInput.wasReleased(MappedInputManager::Button::Confirm);
+    // Press only: the connect blocks, so the release would arrive afterwards as a second attempt.
+    const bool connectPressed = mappedInput.wasPressed(MappedInputManager::Button::Confirm);
 
     if (connectPressed) {
       LOG_DBG("BTK", "Pairing control: connect selected candidate");

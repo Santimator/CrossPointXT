@@ -44,7 +44,8 @@ constexpr uint16_t APPEARANCE_KEYBOARD = 0x03C1;
 // and each one is bounded; there is no background rescan.
 constexpr uint32_t DISCOVERY_SCAN_MS = 10000;
 constexpr uint32_t RECONNECT_SCAN_MS = 20000;
-constexpr int8_t TX_POWER_DBM = 3;
+// +3 dBm lost the link during connection setup (HCI 0x3E) at RSSI around -77 dBm.
+constexpr int8_t TX_POWER_DBM = 9;
 // NimBLE allocates with plain new, which aborts on OOM under -fno-exceptions. BLE is not
 // started, and a scan or connect is not run, below these margins.
 constexpr size_t MIN_FREE_HEAP_TO_START = 40 * 1024;
@@ -140,8 +141,13 @@ bool connectKeyboardAddress(const NimBLEAddress& address, const char* name) {
   }
   bluetoothKeyboardInputSetConnecting(true);
 
-  auto* client = NimBLEDevice::createClient();
+  // NimBLE has a single client slot. A timed-out attempt can still finish connecting in the
+  // background and keep that slot, so reuse a leftover client before creating one.
+  NimBLEClient* client = NimBLEDevice::getClientByPeerAddress(address);
+  if (!client) client = NimBLEDevice::getDisconnectedClient();
+  if (!client) client = NimBLEDevice::createClient();
   if (!client) {
+    LOG_ERR("BTK", "No free BLE client slot");
     bluetoothKeyboardInputSetConnecting(false);
     retryAfterConnectFailure();
     return false;
@@ -151,13 +157,17 @@ bool connectKeyboardAddress(const NimBLEAddress& address, const char* name) {
   // Freed by NimBLE once the link drops; connect failures are deleted explicitly below.
   client->setSelfDelete(true, false);
   client->setConnectTimeout(CONNECT_TIMEOUT_MS);
-  client->setConnectRetries(0);
-  client->setConnectionParams(24, 48, 0, 60);
+  // Retries only cover HCI 0x3E (link lost while being established).
+  client->setConnectRetries(2);
+  // 30-60 ms interval, no latency, 4 s supervision timeout.
+  client->setConnectionParams(24, 48, 0, 400);
 
   LOG_INF("BTK", "Connecting to BLE keyboard candidate '%s' (%s, type=%u, timeout=%lu ms)", name,
           address.toString().c_str(), address.getType(), CONNECT_TIMEOUT_MS);
   const unsigned long connectStart = millis();
-  if (!client->connect(address)) {
+  if (client->isConnected()) {
+    LOG_INF("BTK", "Reusing an already connected client");
+  } else if (!client->connect(address)) {
     LOG_ERR("BTK", "Connect failed after %lu ms, rc=%d", millis() - connectStart, client->getLastError());
     NimBLEDevice::deleteClient(client);
     bluetoothKeyboardInputSetConnecting(false);
@@ -168,7 +178,8 @@ bool connectKeyboardAddress(const NimBLEAddress& address, const char* name) {
   LOG_INF("BTK", "Link up after %lu ms, discovering HID service", millis() - connectStart);
   auto* hidService = client->getService(NimBLEUUID(HID_SERVICE_UUID));
   if (!hidService) {
-    LOG_ERR("BTK", "Connected candidate has no HID service");
+    LOG_ERR("BTK", "Connected candidate has no HID service (rc=%d, connected=%d)", client->getLastError(),
+            client->isConnected());
     client->disconnect();
     NimBLEDevice::deleteClient(client);
     bluetoothKeyboardInputSetConnecting(false);
