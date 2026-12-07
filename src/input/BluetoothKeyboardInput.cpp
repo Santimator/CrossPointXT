@@ -159,8 +159,8 @@ bool connectKeyboardAddress(const NimBLEAddress& address, const char* name) {
   client->setConnectTimeout(CONNECT_TIMEOUT_MS);
   // Retries only cover HCI 0x3E (link lost while being established).
   client->setConnectRetries(2);
-  // 30-60 ms interval, no latency, 4 s supervision timeout.
-  client->setConnectionParams(24, 48, 0, 400);
+  // 15-30 ms interval (what phones use for keyboards), no latency, 4 s supervision timeout.
+  client->setConnectionParams(12, 24, 0, 400);
 
   LOG_INF("BTK", "Connecting to BLE keyboard candidate '%s' (%s, type=%u, timeout=%lu ms)", name,
           address.toString().c_str(), address.getType(), CONNECT_TIMEOUT_MS);
