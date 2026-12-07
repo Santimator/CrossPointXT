@@ -47,6 +47,7 @@ void TextEditorActivity::onEnter() {
 
 void TextEditorActivity::onExit() {
   saveCurrentDocument();
+  BT_KEYBOARD.stop();
   Activity::onExit();
 }
 

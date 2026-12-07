@@ -297,10 +297,15 @@ void BluetoothKeyboardInput::begin() {
 
 #if CROSSPOINT_HAS_NIMBLE
   if (!started) {
-    NimBLEDevice::init("CrossPoint");
+    if (!NimBLEDevice::init("CrossPoint")) {
+      LOG_ERR("BTK", "NimBLE init failed");
+      unavailable = true;
+      bumpStatus();
+      return;
+    }
     NimBLEDevice::setSecurityIOCap(BLE_SM_IO_CAP_NO_IO);
     NimBLEDevice::setSecurityAuth(true, false, true);
-    NimBLEDevice::setPower(ESP_PWR_LVL_P9);
+    NimBLEDevice::setPower(9);  // dBm
     auto* scan = NimBLEDevice::getScan();
     scan->setScanCallbacks(&scanCallbacks, false);
     scan->setActiveScan(true);
@@ -327,10 +332,17 @@ void BluetoothKeyboardInput::stop() {
   if (started) {
     NimBLEDevice::getScan()->stop();
     if (connectedClient) {
-      connectedClient->disconnect();
-      NimBLEDevice::deleteClient(connectedClient);
+      NimBLEClient* client = connectedClient;
       connectedClient = nullptr;
+      // Disconnects and frees the client once the link drops; deinit() below waits for that.
+      NimBLEDevice::deleteClient(client);
     }
+    // Tears down the host task and the controller and frees the scan object, returning the
+    // BLE heap to the rest of the firmware. begin() runs the full init again.
+    if (!NimBLEDevice::deinit(true)) {
+      LOG_ERR("BTK", "NimBLE deinit failed");
+    }
+    started = false;
   }
 #endif
   connected = false;
