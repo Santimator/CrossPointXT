@@ -74,6 +74,8 @@ class BluetoothKeyboardInput {
   volatile bool scanRequested = false;
   volatile bool unavailable = false;
   volatile bool lowMemory = false;
+  // Last connect was not answered (HCI 0x3E or timeout): keyboard not in pairing mode.
+  volatile bool connectRefused = false;
   // Set from the NimBLE host task; the scan is stopped from update() on the main task.
   volatile bool stopScanRequested = false;
   volatile unsigned long lastKeyAt = 0;
@@ -131,6 +133,7 @@ class BluetoothKeyboardInput {
   friend void bluetoothKeyboardInputSetConnecting(bool value);
   friend void bluetoothKeyboardInputSetScanning(bool value);
   friend void bluetoothKeyboardInputSetScanRequested(bool value);
+  friend void bluetoothKeyboardInputSetConnectRefused(bool value);
   friend void bluetoothKeyboardInputSetUnavailable(bool value);
   friend void bluetoothKeyboardInputRequestScanStop(bool lowMemory);
   friend bool bluetoothKeyboardInputScanStopPending();

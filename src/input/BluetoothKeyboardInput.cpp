@@ -26,6 +26,7 @@ void bluetoothKeyboardInputSetConnected(bool value);
 void bluetoothKeyboardInputSetConnecting(bool value);
 void bluetoothKeyboardInputSetScanning(bool value);
 void bluetoothKeyboardInputSetScanRequested(bool value);
+void bluetoothKeyboardInputSetConnectRefused(bool value);
 void bluetoothKeyboardInputRequestScanStop(bool lowMemory);
 bool bluetoothKeyboardInputScanStopPending();
 void bluetoothKeyboardInputRecordDevice(bool candidate);
@@ -44,12 +45,13 @@ constexpr uint16_t APPEARANCE_KEYBOARD = 0x03C1;
 // and each one is bounded; there is no background rescan.
 constexpr uint32_t DISCOVERY_SCAN_MS = 10000;
 constexpr uint32_t RECONNECT_SCAN_MS = 20000;
-// +3 dBm lost the link during connection setup (HCI 0x3E) at RSSI around -77 dBm.
+// Verified on an X3 with the keyboard at arm's length (RSSI -70..-77 dBm at the X3).
 constexpr int8_t TX_POWER_DBM = 9;
 // NimBLE allocates with plain new, which aborts on OOM under -fno-exceptions. BLE is not
 // started, and a scan or connect is not run, below these margins.
-constexpr size_t MIN_FREE_HEAP_TO_START = 40 * 1024;
-constexpr size_t MIN_LARGEST_BLOCK_TO_START = 12 * 1024;
+// Starting BLE (controller + NimBLE host) took ~61 KB of heap on an X3 (97 KB -> 36 KB free).
+constexpr size_t MIN_FREE_HEAP_TO_START = 76 * 1024;
+constexpr size_t MIN_LARGEST_BLOCK_TO_START = 16 * 1024;
 constexpr size_t MIN_FREE_HEAP_WHILE_ACTIVE = 16 * 1024;
 constexpr size_t MIN_LARGEST_BLOCK_WHILE_ACTIVE = 4 * 1024;
 constexpr uint32_t CONNECT_TIMEOUT_MS = 8000;
@@ -157,10 +159,11 @@ bool connectKeyboardAddress(const NimBLEAddress& address, const char* name) {
   // Freed by NimBLE once the link drops; connect failures are deleted explicitly below.
   client->setSelfDelete(true, false);
   client->setConnectTimeout(CONNECT_TIMEOUT_MS);
-  // Retries only cover HCI 0x3E (link lost while being established).
-  client->setConnectRetries(2);
-  // 15-30 ms interval (what phones use for keyboards), no latency, 4 s supervision timeout.
-  client->setConnectionParams(12, 24, 0, 400);
+  // HCI 0x3E almost always means the keyboard is not in pairing mode and only accepts its
+  // bonded host; retrying just delays telling the user. NimBLE's default connection
+  // parameters are kept: keyboards request their own once connected.
+  client->setConnectRetries(0);
+  bluetoothKeyboardInputSetConnectRefused(false);
 
   LOG_INF("BTK", "Connecting to BLE keyboard candidate '%s' (%s, type=%u, timeout=%lu ms)", name,
           address.toString().c_str(), address.getType(), CONNECT_TIMEOUT_MS);
@@ -168,8 +171,14 @@ bool connectKeyboardAddress(const NimBLEAddress& address, const char* name) {
   if (client->isConnected()) {
     LOG_INF("BTK", "Reusing an already connected client");
   } else if (!client->connect(address)) {
-    LOG_ERR("BTK", "Connect failed after %lu ms, rc=%d", millis() - connectStart, client->getLastError());
+    const int rc = client->getLastError();
+    LOG_ERR("BTK", "Connect failed after %lu ms, rc=%d", millis() - connectStart, rc);
     NimBLEDevice::deleteClient(client);
+    if (rc == BLE_HS_HCI_ERR(BLE_ERR_CONN_ESTABLISHMENT) || rc == BLE_HS_ETIMEOUT) {
+      bluetoothKeyboardInputSetConnectRefused(true);
+    }
+    // A keyboard in pairing mode advertises from a different address: list it afresh.
+    BT_KEYBOARD.clearCandidates();
     bluetoothKeyboardInputSetConnecting(false);
     retryAfterConnectFailure();
     return false;
@@ -342,6 +351,11 @@ void bluetoothKeyboardInputSetScanRequested(const bool value) {
   BT_KEYBOARD.bumpStatus();
 }
 
+void bluetoothKeyboardInputSetConnectRefused(const bool value) {
+  BT_KEYBOARD.connectRefused = value;
+  BT_KEYBOARD.bumpStatus();
+}
+
 void bluetoothKeyboardInputSetUnavailable(const bool value) {
   BT_KEYBOARD.unavailable = value;
   BT_KEYBOARD.bumpStatus();
@@ -383,6 +397,7 @@ void BluetoothKeyboardInput::begin() {
   scanRequested = true;
   unavailable = false;
   lowMemory = false;
+  connectRefused = false;
   stopScanRequested = false;
   lastKeyAt = 0;
   devicesSeen = 0;
@@ -652,6 +667,7 @@ const char* BluetoothKeyboardInput::getStatusText() const {
   if (lowMemory) return "Not enough memory for Bluetooth";
   if (isConnected()) return "Keyboard connected";
   if (connecting) return "Connecting to keyboard";
+  if (connectRefused) return "Keyboard refused: hold its pairing key until it blinks fast";
   if (hasSavedKeyboard && scanning) {
     snprintf(statusText, sizeof(statusText), "Looking for %s", savedKeyboard.name);
     return statusText;
