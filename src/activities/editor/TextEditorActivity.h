@@ -38,6 +38,13 @@ class TextEditorActivity final : public Activity {
     uint32_t modified = 0;
   };
 
+  enum class PromptMode : uint8_t { NewNote, Rename };
+  enum class MenuAction : uint8_t { NewNote, Rename, Delete, Exit, OpenNote };
+  struct MenuEntry {
+    MenuAction action;
+    int noteIndex;
+  };
+
   std::vector<std::string> lines;
   std::vector<NoteFile> noteFiles;
   std::string currentNotePath;
@@ -49,6 +56,13 @@ class TextEditorActivity final : public Activity {
   bool dirty = false;
   bool saveFailed = false;
   bool creatingNewFile = false;
+  PromptMode promptMode = PromptMode::NewNote;
+  bool menuOpen = false;
+  // OK opens the menu on release, but only for a press that started with the keyboard connected:
+  // the release of the OK press that connected it must not open the menu.
+  bool confirmArmed = false;
+  int menuSelected = 0;
+  std::string menuFilter;
   bool deleteFileHoldConsumed = false;
   int cursorWordHoldDirection = 0;
   unsigned long lastEditAt = 0;
@@ -65,6 +79,17 @@ class TextEditorActivity final : public Activity {
   void openNotePath(const std::string& path);
   void openAdjacentNote(int direction);
   void startNewFilePrompt();
+  void startRenamePrompt();
+  std::string uniqueNotePath(std::string& fileName) const;
+  void renameCurrentNote(std::string fileName);
+  void openMenu();
+  void closeMenu();
+  std::vector<MenuEntry> buildMenuEntries() const;
+  void activateMenuEntry(const MenuEntry& entry);
+  void moveMenuSelection(int direction);
+  void handleMenuControls();
+  void handleMenuKeyEvent();
+  void renderMenu(int pageWidth, int pageHeight);
   void cancelNewFilePrompt();
   void confirmNewFilePrompt();
   void startDeleteFileConfirmation();

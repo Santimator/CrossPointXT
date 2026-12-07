@@ -43,6 +43,8 @@ class BluetoothKeyboardInput {
   void update();
   bool isAvailable() const;
   bool isConnected() const;
+  // BLE was started at some point since begin(); its heap is fragmented until a reboot.
+  bool usedRadio() const { return radioUsed; }
   // Scanning or connecting: both are bounded by their timeouts.
   bool isBusy() const { return scanning || connecting; }
   unsigned long millisSinceLastKey() const;
@@ -74,6 +76,7 @@ class BluetoothKeyboardInput {
   volatile bool scanRequested = false;
   volatile bool unavailable = false;
   volatile bool lowMemory = false;
+  bool radioUsed = false;
   // Last connect was not answered (HCI 0x3E or timeout): keyboard not in pairing mode.
   volatile bool connectRefused = false;
   // Set from the NimBLE host task; the scan is stopped from update() on the main task.

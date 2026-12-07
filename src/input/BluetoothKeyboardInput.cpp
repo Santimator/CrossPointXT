@@ -60,6 +60,10 @@ constexpr unsigned long PAIRING_TIMEOUT_MS = 15000;
 constexpr unsigned long WORD_HOLD_DELAY_MS = 1000;
 constexpr unsigned long WORD_REPEAT_MS = 1000;
 
+constexpr const char* UNNAMED_KEYBOARD = "Unnamed keyboard";
+constexpr uint16_t GAP_SERVICE_UUID = 0x1800;
+constexpr uint16_t GAP_DEVICE_NAME_UUID = 0x2A00;
+
 portMUX_TYPE queueMux = portMUX_INITIALIZER_UNLOCKED;
 portMUX_TYPE stateMux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -254,7 +258,13 @@ bool connectKeyboardAddress(const NimBLEAddress& address, const char* name) {
   bluetoothKeyboardInputSetConnecting(false);
   bluetoothKeyboardInputSetConnected(true);
   BluetoothKeyboardInput::Candidate connectedKeyboard;
-  std::strncpy(connectedKeyboard.name, name, sizeof(connectedKeyboard.name) - 1);
+  std::string keyboardName = name;
+  if (keyboardName == UNNAMED_KEYBOARD) {
+    // Reconnection adverts often carry no name; the GAP Device Name is readable once linked.
+    const std::string gapName = client->getValue(NimBLEUUID(GAP_SERVICE_UUID), NimBLEUUID(GAP_DEVICE_NAME_UUID));
+    if (!gapName.empty()) keyboardName = gapName;
+  }
+  std::strncpy(connectedKeyboard.name, keyboardName.c_str(), sizeof(connectedKeyboard.name) - 1);
   std::strncpy(connectedKeyboard.address, address.toString().c_str(), sizeof(connectedKeyboard.address) - 1);
   connectedKeyboard.addressType = address.getType();
   BT_KEYBOARD.saveKeyboard(connectedKeyboard);
@@ -273,7 +283,7 @@ class KeyboardAdvertisedDeviceCallbacks : public NimBLEScanCallbacks {
     }
 
     BluetoothKeyboardInput::Candidate keyboardCandidate;
-    const std::string name = advertisedDevice->haveName() ? advertisedDevice->getName() : "Unnamed keyboard";
+    const std::string name = advertisedDevice->haveName() ? advertisedDevice->getName() : UNNAMED_KEYBOARD;
     const NimBLEAddress& address = advertisedDevice->getAddress();
     std::strncpy(keyboardCandidate.name, name.c_str(), sizeof(keyboardCandidate.name) - 1);
     std::strncpy(keyboardCandidate.address, address.toString().c_str(), sizeof(keyboardCandidate.address) - 1);
@@ -397,6 +407,7 @@ void BluetoothKeyboardInput::begin() {
   scanRequested = true;
   unavailable = false;
   lowMemory = false;
+  radioUsed = false;
   connectRefused = false;
   stopScanRequested = false;
   lastKeyAt = 0;
@@ -433,6 +444,7 @@ bool BluetoothKeyboardInput::startStack() {
   }
 
   powerManager.setBleActive(true);
+  radioUsed = true;
   if (!NimBLEDevice::init("CrossPoint")) {
     LOG_ERR("BTK", "NimBLE init failed");
     NimBLEDevice::deinit(true);
@@ -743,7 +755,11 @@ void BluetoothKeyboardInput::saveKeyboard(const Candidate& candidate) {
 }
 
 bool BluetoothKeyboardInput::matchesSavedKeyboard(const Candidate& candidate) const {
-  if (!hasSavedKeyboard || candidate.name[0] == '\0') return false;
+  if (!hasSavedKeyboard) return false;
+  if (savedKeyboard.address[0] != '\0' && std::strcmp(candidate.address, savedKeyboard.address) == 0) return true;
+  // Name matching covers keyboards that advertise from a new address, but never the placeholder
+  // name: any nameless device nearby would match it.
+  if (candidate.name[0] == '\0' || std::strcmp(candidate.name, UNNAMED_KEYBOARD) == 0) return false;
   return std::strcmp(candidate.name, savedKeyboard.name) == 0;
 }
 

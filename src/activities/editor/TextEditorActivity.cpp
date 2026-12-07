@@ -10,6 +10,7 @@
 #include <iterator>
 
 #include "CrossPointState.h"
+#include "SilentRestart.h"
 #include "Utf8.h"
 #include "activities/util/ConfirmationActivity.h"
 #include "components/UITheme.h"
@@ -47,8 +48,13 @@ void TextEditorActivity::onEnter() {
 
 void TextEditorActivity::onExit() {
   saveCurrentDocument();
+  const bool restart = BT_KEYBOARD.usedRadio();
   BT_KEYBOARD.stop();
   Activity::onExit();
+  // NimBLE and the controller leave the heap fragmented (largest free block ~61 KB -> ~25 KB),
+  // which the reader's 32 KB buffers then trip over. A silent reboot back to Home starts clean;
+  // it is skipped when the exit is for deep sleep.
+  if (restart) silentRestart();
 }
 
 bool TextEditorActivity::preventAutoSleep() {
@@ -58,7 +64,7 @@ bool TextEditorActivity::preventAutoSleep() {
 }
 
 void TextEditorActivity::loop() {
-  if (!creatingNewFile && mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+  if (!creatingNewFile && !menuOpen && mappedInput.wasReleased(MappedInputManager::Button::Back)) {
     onGoHome();
     return;
   }
@@ -74,6 +80,9 @@ void TextEditorActivity::loop() {
   if (creatingNewFile) {
     handleNewFilePromptControls();
     handleNewFilePromptKeyEvent();
+  } else if (menuOpen) {
+    handleMenuControls();
+    if (menuOpen) handleMenuKeyEvent();
   } else if (!handlePairingControls() && !handleDocumentControls() && !handleCursorControls()) {
     handleKeyEvent();
   }
@@ -140,10 +149,15 @@ void TextEditorActivity::render(RenderLock&&) {
 
   if (creatingNewFile) {
     renderNewFilePrompt(pageWidth, pageHeight);
+  } else if (menuOpen) {
+    renderMenu(pageWidth, pageHeight);
   }
 
   if (creatingNewFile) {
     const auto labels = mappedInput.mapLabels("Cancel", "Save", "", "");
+    GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+  } else if (menuOpen) {
+    const auto labels = mappedInput.mapLabels("Close", "Select", "Up", "Down");
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   } else if (!BT_KEYBOARD.isConnected()) {
     const auto labels = mappedInput.mapLabels("Back", candidateCount > 0 ? "Connect" : "Scan",
@@ -311,7 +325,57 @@ void TextEditorActivity::openAdjacentNote(const int direction) {
 void TextEditorActivity::startNewFilePrompt() {
   saveCurrentDocument();
   pendingFileName.clear();
+  promptMode = PromptMode::NewNote;
   creatingNewFile = true;
+  requestUpdate();
+}
+
+void TextEditorActivity::startRenamePrompt() {
+  if (currentNotePath.empty() || currentNoteName.empty()) return;
+  saveCurrentDocument();
+  pendingFileName = currentNoteName;
+  const size_t extensionStart = pendingFileName.rfind('.');
+  if (extensionStart != std::string::npos && hasNoteExtension(pendingFileName.c_str())) {
+    pendingFileName.resize(extensionStart);
+  }
+  promptMode = PromptMode::Rename;
+  creatingNewFile = true;
+  requestUpdate();
+}
+
+// Picks a free path in NOTES_DIR for fileName, appending " 2", " 3"... and updating fileName.
+std::string TextEditorActivity::uniqueNotePath(std::string& fileName) const {
+  std::string path = std::string(NOTES_DIR) + "/" + fileName;
+  if (Storage.exists(path.c_str())) {
+    const size_t extensionStart = fileName.rfind('.');
+    const std::string stem = extensionStart == std::string::npos ? fileName : fileName.substr(0, extensionStart);
+    const std::string extension = extensionStart == std::string::npos ? ".txt" : fileName.substr(extensionStart);
+    for (int suffix = 2; suffix < 1000 && Storage.exists(path.c_str()); suffix++) {
+      fileName = stem + " " + std::to_string(suffix) + extension;
+      path = std::string(NOTES_DIR) + "/" + fileName;
+    }
+  }
+  return path;
+}
+
+void TextEditorActivity::renameCurrentNote(std::string fileName) {
+  creatingNewFile = false;
+  pendingFileName.clear();
+  if (currentNotePath.empty() || fileName == currentNoteName) {
+    requestUpdate();
+    return;
+  }
+
+  const std::string newPath = uniqueNotePath(fileName);
+  if (!Storage.rename(currentNotePath.c_str(), newPath.c_str())) {
+    LOG_ERR("TXTEDIT", "Failed to rename %s to %s", currentNotePath.c_str(), newPath.c_str());
+    requestUpdate();
+    return;
+  }
+  currentNotePath = newPath;
+  currentNoteName = fileName;
+  loadNotes();
+  rememberCurrentNote();
   requestUpdate();
 }
 
@@ -329,18 +393,13 @@ void TextEditorActivity::confirmNewFilePrompt() {
   if (!hasNoteExtension(fileName.c_str())) {
     fileName += ".txt";
   }
+  if (promptMode == PromptMode::Rename) {
+    renameCurrentNote(fileName);
+    return;
+  }
 
   Storage.ensureDirectoryExists(NOTES_DIR);
-  std::string path = std::string(NOTES_DIR) + "/" + fileName;
-  if (Storage.exists(path.c_str())) {
-    const size_t extensionStart = fileName.rfind('.');
-    const std::string stem = extensionStart == std::string::npos ? fileName : fileName.substr(0, extensionStart);
-    const std::string extension = extensionStart == std::string::npos ? ".txt" : fileName.substr(extensionStart);
-    for (int suffix = 2; suffix < 1000 && Storage.exists(path.c_str()); suffix++) {
-      fileName = stem + " " + std::to_string(suffix) + extension;
-      path = std::string(NOTES_DIR) + "/" + fileName;
-    }
-  }
+  const std::string path = uniqueNotePath(fileName);
 
   saveFailed = !Storage.writeFile(path.c_str(), String(""));
   if (saveFailed) {
@@ -401,6 +460,14 @@ void TextEditorActivity::deleteCurrentFile() {
 }
 
 bool TextEditorActivity::handleDocumentControls() {
+  if (mappedInput.wasPressed(MappedInputManager::Button::Confirm)) confirmArmed = true;
+  if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+    const bool armed = confirmArmed;
+    confirmArmed = false;
+    if (armed) openMenu();
+    return true;
+  }
+
   if (mappedInput.isPressed(MappedInputManager::Button::Down) && mappedInput.getHeldTime() >= SIDE_BUTTON_HOLD_MS) {
     startNewFilePrompt();
     return true;
@@ -827,7 +894,7 @@ void TextEditorActivity::handleKeyEvent() {
         changed = true;
         break;
       case BluetoothKeyboardInput::KeyType::Escape:
-        onGoHome();
+        openMenu();
         return;
       default:
         break;
@@ -1238,6 +1305,224 @@ int TextEditorActivity::renderCandidatePicker(const int x, const int y, const in
   return rowY - y;
 }
 
+namespace {
+constexpr int MENU_MAX_VISIBLE_ROWS = 9;
+
+bool containsIgnoreCase(const std::string& haystack, const std::string& needle) {
+  if (needle.empty()) return true;
+  auto lower = [](unsigned char c) { return static_cast<char>(std::tolower(c)); };
+  return std::search(haystack.begin(), haystack.end(), needle.begin(), needle.end(),
+                     [&](char a, char b) { return lower(a) == lower(b); }) != haystack.end();
+}
+
+const char* menuActionLabel(const uint8_t action) {
+  switch (action) {
+    case 0:
+      return "New note";
+    case 1:
+      return "Rename this note";
+    case 2:
+      return "Delete this note";
+    case 3:
+      return "Exit editor";
+    default:
+      return "";
+  }
+}
+}  // namespace
+
+void TextEditorActivity::openMenu() {
+  saveCurrentDocument();
+  loadNotes();
+  menuFilter.clear();
+  menuSelected = 0;
+  menuOpen = true;
+  requestUpdate();
+}
+
+void TextEditorActivity::closeMenu() {
+  menuOpen = false;
+  menuFilter.clear();
+  requestUpdate();
+}
+
+// Actions first, then the notes; typing filters the list down to matching notes.
+std::vector<TextEditorActivity::MenuEntry> TextEditorActivity::buildMenuEntries() const {
+  std::vector<MenuEntry> entries;
+  entries.reserve(noteFiles.size() + 4);
+  if (menuFilter.empty()) {
+    entries.push_back({MenuAction::NewNote, -1});
+    entries.push_back({MenuAction::Rename, -1});
+    entries.push_back({MenuAction::Delete, -1});
+    entries.push_back({MenuAction::Exit, -1});
+  }
+  for (size_t i = 0; i < noteFiles.size(); i++) {
+    if (containsIgnoreCase(noteFiles[i].name, menuFilter)) {
+      entries.push_back({MenuAction::OpenNote, static_cast<int>(i)});
+    }
+  }
+  return entries;
+}
+
+void TextEditorActivity::moveMenuSelection(const int direction) {
+  const int count = static_cast<int>(buildMenuEntries().size());
+  if (count == 0) return;
+  menuSelected = ((menuSelected + direction) % count + count) % count;
+  requestUpdate();
+}
+
+void TextEditorActivity::activateMenuEntry(const MenuEntry& entry) {
+  closeMenu();
+  switch (entry.action) {
+    case MenuAction::NewNote:
+      startNewFilePrompt();
+      break;
+    case MenuAction::Rename:
+      startRenamePrompt();
+      break;
+    case MenuAction::Delete:
+      startDeleteFileConfirmation();
+      break;
+    case MenuAction::Exit:
+      onGoHome();
+      break;
+    case MenuAction::OpenNote:
+      if (entry.noteIndex >= 0 && entry.noteIndex < static_cast<int>(noteFiles.size()) &&
+          noteFiles[entry.noteIndex].path != currentNotePath) {
+        openNoteAt(entry.noteIndex);
+      }
+      break;
+  }
+}
+
+void TextEditorActivity::handleMenuControls() {
+  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+    closeMenu();
+    return;
+  }
+  if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+    const auto entries = buildMenuEntries();
+    if (menuSelected >= 0 && menuSelected < static_cast<int>(entries.size())) activateMenuEntry(entries[menuSelected]);
+    return;
+  }
+  if (mappedInput.wasPressed(MappedInputManager::Button::Left) ||
+      mappedInput.wasPressed(MappedInputManager::Button::Up) ||
+      mappedInput.wasPressed(MappedInputManager::Button::PageBack)) {
+    moveMenuSelection(-1);
+    return;
+  }
+  if (mappedInput.wasPressed(MappedInputManager::Button::Right) ||
+      mappedInput.wasPressed(MappedInputManager::Button::Down) ||
+      mappedInput.wasPressed(MappedInputManager::Button::PageForward)) {
+    moveMenuSelection(1);
+  }
+}
+
+void TextEditorActivity::handleMenuKeyEvent() {
+  bool changed = false;
+  BluetoothKeyboardInput::KeyEvent event;
+  while (menuOpen && BT_KEYBOARD.popEvent(event)) {
+    switch (event.type) {
+      case BluetoothKeyboardInput::KeyType::Up:
+      case BluetoothKeyboardInput::KeyType::Left:
+        moveMenuSelection(-1);
+        break;
+      case BluetoothKeyboardInput::KeyType::Down:
+      case BluetoothKeyboardInput::KeyType::Right:
+        moveMenuSelection(1);
+        break;
+      case BluetoothKeyboardInput::KeyType::Enter: {
+        const auto entries = buildMenuEntries();
+        if (menuSelected >= 0 && menuSelected < static_cast<int>(entries.size())) {
+          activateMenuEntry(entries[menuSelected]);
+        }
+        return;
+      }
+      case BluetoothKeyboardInput::KeyType::Escape:
+        closeMenu();
+        return;
+      case BluetoothKeyboardInput::KeyType::Character:
+        if (menuFilter.size() < 32) {
+          if (event.text[0] != '\0') {
+            menuFilter += event.text;
+          } else {
+            menuFilter.push_back(event.character);
+          }
+          menuSelected = 0;
+          changed = true;
+        }
+        break;
+      case BluetoothKeyboardInput::KeyType::Backspace:
+      case BluetoothKeyboardInput::KeyType::DeleteKey:
+      case BluetoothKeyboardInput::KeyType::DeleteWord:
+        if (!menuFilter.empty()) {
+          utf8RemoveLastChar(menuFilter);
+          menuSelected = 0;
+          changed = true;
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  if (changed) requestUpdate();
+}
+
+void TextEditorActivity::renderMenu(const int pageWidth, const int pageHeight) {
+  const auto entries = buildMenuEntries();
+  const int rowHeight = renderer.getLineHeight(UI_12_FONT_ID) + 10;
+  const int titleHeight = renderer.getLineHeight(UI_12_FONT_ID) + 16;
+  const int count = static_cast<int>(entries.size());
+  const int visibleRows = std::max(1, std::min(count, MENU_MAX_VISIBLE_ROWS));
+  const int panelWidth = pageWidth - EDITOR_MARGIN_X * 2;
+  const int panelHeight = titleHeight + std::max(1, visibleRows) * rowHeight + 12;
+  const int x = EDITOR_MARGIN_X;
+  const int y = std::min(EDITOR_MARGIN_TOP, std::max(0, pageHeight - panelHeight));
+
+  renderer.fillRect(x - 2, y - 2, panelWidth + 4, panelHeight + 4, true);
+  renderer.fillRect(x, y, panelWidth, panelHeight, false);
+  renderer.drawRect(x, y, panelWidth, panelHeight, true);
+
+  renderer.drawText(UI_12_FONT_ID, x + 12, y + 8, "Notes", true, EpdFontFamily::BOLD);
+  const std::string search = menuFilter.empty() ? std::string("Type to search") : "Search: " + menuFilter;
+  const int titleWidth = renderer.getTextWidth(UI_12_FONT_ID, "Notes", EpdFontFamily::BOLD);
+  const std::string visibleSearch = renderer.truncatedText(UI_12_FONT_ID, search.c_str(), panelWidth - titleWidth - 48);
+  const int searchWidth = renderer.getTextWidth(UI_12_FONT_ID, visibleSearch.c_str());
+  if (menuFilter.empty()) {
+    drawGrayTextLine(UI_12_FONT_ID, x + panelWidth - 12 - searchWidth, y + 8, visibleSearch);
+  } else {
+    renderer.drawText(UI_12_FONT_ID, x + panelWidth - 12 - searchWidth, y + 8, visibleSearch.c_str(), true);
+  }
+  renderer.drawLine(x + 8, y + titleHeight - 4, x + panelWidth - 8, y + titleHeight - 4, true);
+
+  if (count == 0) {
+    drawGrayTextLine(UI_12_FONT_ID, x + 16, y + titleHeight + 4, "No matching notes");
+    return;
+  }
+
+  const int selected = std::max(0, std::min(menuSelected, count - 1));
+  int first = selected - visibleRows / 2;
+  first = std::max(0, std::min(first, count - visibleRows));
+  for (int row = 0; row < visibleRows; row++) {
+    const MenuEntry& entry = entries[first + row];
+    const int rowY = y + titleHeight + row * rowHeight;
+    std::string label;
+    if (entry.action == MenuAction::OpenNote) {
+      label = noteFiles[entry.noteIndex].name;
+      if (noteFiles[entry.noteIndex].path == currentNotePath) label += "  (open)";
+    } else {
+      label = menuActionLabel(static_cast<uint8_t>(entry.action));
+    }
+    label = renderer.truncatedText(UI_12_FONT_ID, label.c_str(), panelWidth - 40);
+    if (first + row == selected) {
+      drawGrayBackground(x + 6, rowY, panelWidth - 12, rowHeight - 2);
+    }
+    const bool isAction = entry.action != MenuAction::OpenNote;
+    renderer.drawText(UI_12_FONT_ID, x + 18, rowY + 4, label.c_str(), true,
+                      isAction ? EpdFontFamily::BOLD : EpdFontFamily::REGULAR);
+  }
+}
+
 void TextEditorActivity::renderNewFilePrompt(const int pageWidth, const int pageHeight) {
   const int panelWidth = std::min(pageWidth - EDITOR_MARGIN_X * 2, 360);
   const int panelHeight = 92;
@@ -1249,7 +1534,8 @@ void TextEditorActivity::renderNewFilePrompt(const int pageWidth, const int page
   renderer.fillRect(x - 2, y - 2, panelWidth + 4, panelHeight + 4, true);
   renderer.fillRect(x, y, panelWidth, panelHeight, false);
   renderer.drawRect(x, y, panelWidth, panelHeight, true);
-  renderer.drawText(UI_12_FONT_ID, x + 12, y + 12, "New note", true, EpdFontFamily::BOLD);
+  renderer.drawText(UI_12_FONT_ID, x + 12, y + 12, promptMode == PromptMode::Rename ? "Rename note" : "New note", true,
+                    EpdFontFamily::BOLD);
 
   renderer.drawRect(x + 12, inputY, panelWidth - 24, inputHeight, true);
   std::string visibleName = pendingFileName.empty() ? " " : pendingFileName;
